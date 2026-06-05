@@ -45,10 +45,15 @@ sleep 2
 if [ "$ENVIRONMENT" = "dev" ] || [ "$ENVIRONMENT" = "local" ]; then
     if [ "$DEBUG" = "true" ]; then
         echo "Waiting for the debugger to attach..."
-        exec debugpy --wait-for-client --listen $BIND_ADDRESS:$DEBUG_PORT -m gunicorn -w 1 -k uvicorn.workers.UvicornWorker -t 30000 --bind=$BIND_ADDRESS:$HTTP_PORT --log-level debug --reload --access-logfile - --error-logfile - cognee.api.client:app
+        exec debugpy --wait-for-client --listen $BIND_ADDRESS:$DEBUG_PORT -m gunicorn -w 1 -k uvicorn.workers.UvicornWorker -t 600 --graceful-timeout 30 --bind=$BIND_ADDRESS:$HTTP_PORT --log-level info --access-logfile - --error-logfile - cognee.api.client:app
     else
-        exec gunicorn -w 1 -k uvicorn.workers.UvicornWorker -t 30000 --bind=$BIND_ADDRESS:$HTTP_PORT --log-level debug --reload --access-logfile - --error-logfile - cognee.api.client:app
+        # Hardened 2026-05-29: production-grade flags even in dev branch.
+        # -w 2: one stuck request no longer takes down the whole API.
+        # -t 600: gunicorn auto-kills + respawns a worker hung >10min (was 30000s = 8.3h).
+        # --log-level warning: stops debug-level rich pretty-printing of the full
+        #   knowledge graph, which was the CPU-bound hang root cause. No --reload (dev-only).
+        exec gunicorn -w 2 -k uvicorn.workers.UvicornWorker -t 600 --graceful-timeout 30 --bind=$BIND_ADDRESS:$HTTP_PORT --log-level warning --access-logfile - --error-logfile - cognee.api.client:app
     fi
 else
-    exec gunicorn -w 1 -k uvicorn.workers.UvicornWorker -t 30000 --bind=$BIND_ADDRESS:$HTTP_PORT --log-level error --access-logfile - --error-logfile - cognee.api.client:app
+    exec gunicorn -w 2 -k uvicorn.workers.UvicornWorker -t 600 --graceful-timeout 30 --bind=$BIND_ADDRESS:$HTTP_PORT --log-level error --access-logfile - --error-logfile - cognee.api.client:app
 fi

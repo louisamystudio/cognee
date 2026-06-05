@@ -16,16 +16,17 @@ ARG DEBUG
 # Set environment variable based on the build argument
 ENV DEBUG=${DEBUG}
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
+# Install system dependencies (cache mount preserves .deb files between builds)
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y \
     gcc \
     libpq-dev \
     git \
     curl \
     cmake \
     clang \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
+    build-essential
 
 # Copy pyproject.toml and lockfile first for better caching
 COPY README.md pyproject.toml uv.lock entrypoint.sh ./

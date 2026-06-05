@@ -1,13 +1,102 @@
-"""Data models for the cognitive architecture."""
+"""Data models for the cognitive architecture.
 
+Patched 2026-05-28 with COGNEE_KNOWLEDGEGRAPH_QWEN_SCHEMA_MISMATCH alias normalizer.
+Source patch: compose/patches/qwen_schema_alias_normalizer.py
+"""
+
+import json
+import os
+import threading
+import time
+from collections import Counter
 from enum import Enum, auto
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from cognee.infrastructure.llm.config import (
     get_llm_config,
 )
+
+# --- Qwen schema-drift repair counter (Path B fallback) -------------------- #
+_QWEN_REPAIR_COUNTER = Counter()
+_QWEN_REPAIR_LOCK = threading.Lock()
+_QWEN_REPAIR_LOG = os.environ.get(
+    "QWEN_REPAIR_LOG_PATH",
+    "/app/.cognee/logs/qwen_repair_counts.jsonl",
+)
+try:
+    os.makedirs(os.path.dirname(_QWEN_REPAIR_LOG), exist_ok=True)
+except OSError:
+    pass
+
+
+def _qwen_log_repair(kind: str) -> None:
+    """Increment repair counter and append a line to the repair log.
+
+    Never raises — logging must not break extraction.
+    """
+    with _QWEN_REPAIR_LOCK:
+        _QWEN_REPAIR_COUNTER[kind] += 1
+        try:
+            with open(_QWEN_REPAIR_LOG, "a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": time.time(),
+                            "kind": kind,
+                            "total": _QWEN_REPAIR_COUNTER[kind],
+                        }
+                    )
+                    + "\n"
+                )
+        except OSError:
+            pass
+
+
+def _normalize_kg_payload(data: Any) -> Any:
+    """Normalize known Qwen output drift on a KnowledgeGraph payload in place.
+
+    Only touches keys that match the documented drift pattern:
+      edge.rel_name             -> edge.relationship_name
+      edge.source               -> edge.source_node_id
+      edge.target               -> edge.target_node_id
+      node missing description  -> ""   (only if id + type are present)
+
+    Returns the (possibly mutated) input.
+    """
+    if not isinstance(data, dict):
+        return data
+
+    edges = data.get("edges")
+    if isinstance(edges, list):
+        for edge in edges:
+            if not isinstance(edge, dict):
+                continue
+            if "rel_name" in edge and "relationship_name" not in edge:
+                edge["relationship_name"] = edge.pop("rel_name")
+                _qwen_log_repair("edge_rel_name_to_relationship_name")
+            if "source" in edge and "source_node_id" not in edge:
+                edge["source_node_id"] = edge.pop("source")
+                _qwen_log_repair("edge_source_to_source_node_id")
+            if "target" in edge and "target_node_id" not in edge:
+                edge["target_node_id"] = edge.pop("target")
+                _qwen_log_repair("edge_target_to_target_node_id")
+
+    nodes = data.get("nodes")
+    if isinstance(nodes, list):
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            if "description" not in node and "id" in node and "type" in node:
+                node["description"] = ""
+                _qwen_log_repair("node_description_missing_default")
+
+    return data
+
+
+# --- End Qwen normalizer --------------------------------------------------- #
+
 
 if get_llm_config().llm_provider.lower() == "gemini":
     """
@@ -40,6 +129,11 @@ if get_llm_config().llm_provider.lower() == "gemini":
         description: str
         nodes: list[Node] = Field(..., default_factory=list)
         edges: list[Edge] = Field(..., default_factory=list)
+
+        @model_validator(mode="before")
+        @classmethod
+        def _normalize_qwen_schema_drift(cls, data: Any) -> Any:
+            return _normalize_kg_payload(data)
 else:
 
     class Node(BaseModel):
@@ -67,6 +161,11 @@ else:
 
         nodes: list[Node] = Field(..., default_factory=list)
         edges: list[Edge] = Field(..., default_factory=list)
+
+        @model_validator(mode="before")
+        @classmethod
+        def _normalize_qwen_schema_drift(cls, data: Any) -> Any:
+            return _normalize_kg_payload(data)
 
 
 class GraphQLQuery(BaseModel):

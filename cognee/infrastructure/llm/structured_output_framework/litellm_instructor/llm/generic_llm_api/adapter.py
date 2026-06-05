@@ -151,6 +151,25 @@ class GenericAPIAdapter(LLMInterface):
         """
 
         merged_kwargs = {**self.llm_args, **kwargs}
+        # COGNEE_KNOWLEDGEGRAPH_QWEN_SCHEMA_MISMATCH fix — lift chat_template_kwargs
+        # out of extra_body to top level. vLLM 0.20 silently ignores
+        # extra_body.chat_template_kwargs but honors top-level chat_template_kwargs.
+        # On this build the server default is enable_thinking=true; without this lift
+        # Qwen burns the token budget on a reasoning trace before the structured-output
+        # JSON, which manifests as a multi-minute hang on dense IFC chunks.
+        _eb = merged_kwargs.get("extra_body")
+        if isinstance(_eb, dict) and "chat_template_kwargs" in _eb:
+            _ctk = _eb.pop("chat_template_kwargs")
+            # Only place at top-level if caller did not already set one there.
+            merged_kwargs.setdefault("chat_template_kwargs", _ctk)
+            merged_kwargs["extra_body"] = _eb
+            if not getattr(self, "_qwen_ctk_lift_logged", False):
+                logger.info(
+                    "[qwen-fix] lifted chat_template_kwargs from extra_body to top-level "
+                    "for hosted_vllm/ schema-enforced calls. ctk=%s",
+                    _ctk,
+                )
+                self._qwen_ctk_lift_logged = True
         try:
             async with llm_rate_limiter_context_manager():
                 result = await self.aclient.chat.completions.create(
@@ -197,6 +216,12 @@ class GenericAPIAdapter(LLMInterface):
                 fallback_extra_body = dict(fallback_llm_args.get("extra_body", {}))
                 fallback_extra_body["strict"] = False
                 fallback_llm_args["extra_body"] = fallback_extra_body
+            # Same lift on the fallback path so reasoning stays suppressed there too.
+            _fb_eb = fallback_llm_args.get("extra_body")
+            if isinstance(_fb_eb, dict) and "chat_template_kwargs" in _fb_eb:
+                _fb_ctk = _fb_eb.pop("chat_template_kwargs")
+                fallback_llm_args.setdefault("chat_template_kwargs", _fb_ctk)
+                fallback_llm_args["extra_body"] = _fb_eb
 
             try:
                 async with llm_rate_limiter_context_manager():
