@@ -1,6 +1,7 @@
 """Neo4j Adapter for Graph Database"""
 
 import json
+import re
 import asyncio
 from uuid import UUID
 from textwrap import dedent
@@ -47,6 +48,23 @@ logger = get_logger("Neo4jAdapter")
 
 
 BASE_LABEL = "__Node__"
+
+DEFAULT_RELATIONSHIP_TYPE = "RELATED_TO"
+
+
+def _sanitize_relationship_name(name) -> str:
+    """Normalize an LLM-extracted predicate into a valid Neo4j relationship type.
+
+    apoc.merge.relationship() builds MERGE (a)-[r:<type>]->(b) WITHOUT backtick-quoting
+    <type>; non-identifier characters raise a Cypher SyntaxException that fails the whole
+    add_edges batch (cognify HTTP 500 — observed live 2026-06-10, predicate
+    'should be promoted to'). Valid names pass through unchanged so existing graph
+    relationship types keep merging instead of forking.
+    """
+    sanitized = re.sub(r"\W+", "_", str(name)).strip("_")
+    if sanitized and sanitized[0].isdigit():
+        sanitized = f"_{sanitized}"
+    return sanitized or DEFAULT_RELATIONSHIP_TYPE
 
 
 class Neo4jAdapter(GraphDBInterface):
@@ -448,6 +466,7 @@ class Neo4jAdapter(GraphDBInterface):
 
             - bool: True if the edge exists, otherwise False.
         """
+        edge_label = _sanitize_relationship_name(edge_label)
         query = f"""
             MATCH (from_node: `{BASE_LABEL}`)-[:`{edge_label}`]->(to_node: `{BASE_LABEL}`)
             WHERE from_node.id = $from_node_id AND to_node.id = $to_node_id
@@ -489,7 +508,7 @@ class Neo4jAdapter(GraphDBInterface):
                     {
                         "from_node": str(edge[0]),
                         "to_node": str(edge[1]),
-                        "relationship_name": edge[2],
+                        "relationship_name": _sanitize_relationship_name(edge[2]),
                     }
                     for edge in edges
                 ],
@@ -526,12 +545,13 @@ class Neo4jAdapter(GraphDBInterface):
             The result of the query execution, typically indicating the created edge.
         """
         serialized_properties = self.serialize_properties(edge_properties)
+        safe_relationship_name = _sanitize_relationship_name(relationship_name)
 
         query = dedent(
             f"""\
             MATCH (from_node :`{BASE_LABEL}`{{id: $from_node}}),
                   (to_node :`{BASE_LABEL}`{{id: $to_node}})
-            MERGE (from_node)-[r:`{relationship_name}`]->(to_node)
+            MERGE (from_node)-[r:`{safe_relationship_name}`]->(to_node)
             ON CREATE SET r += $properties, r.updated_at = timestamp()
             ON MATCH SET r += $properties, r.updated_at = timestamp()
             RETURN r
@@ -615,10 +635,11 @@ class Neo4jAdapter(GraphDBInterface):
             {
                 "from_node": str(edge[0]),
                 "to_node": str(edge[1]),
-                "relationship_name": edge[2],
+                "relationship_name": _sanitize_relationship_name(edge[2]),
                 "properties": self._flatten_edge_properties(
                     {
                         **(edge[3] if edge[3] else {}),
+                        "relationship_label": str(edge[2]),
                         "source_node_id": str(edge[0]),
                         "target_node_id": str(edge[1]),
                     }
