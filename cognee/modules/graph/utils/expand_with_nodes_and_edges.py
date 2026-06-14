@@ -18,6 +18,49 @@ from cognee.modules.ontology.get_default_ontology_resolver import (
 )
 
 
+def _extract_lane(belongs_to_set) -> Optional[str]:
+    """G2 fix: derive a lane discriminator for Entity-id namespacing.
+
+    `belongs_to_set` is a list of NodeSet datapoints whose `.name` carries the tags
+    (e.g. "lane:agent_memory", "doc:34517557", "kind:turn", "session:...").
+    We namespace Entity ids by the `lane:` tag(s) ONLY -- NOT by `doc:`/dataset --
+    so:
+      - two documents in the same lane (e.g. both lane:mineru_structured) still share
+        an entity id  ->  cross-document entity resolution within a lane is preserved;
+      - an entity in lane:agent_memory gets a DIFFERENT id than the same name in a doc
+        lane  ->  the G2 storage-merge contamination is structurally impossible.
+
+    Returns a stable, sorted, comma-joined lane string, or None when no `lane:` tag is
+    present (in which case generate_node_id falls back to its legacy name-only id, so
+    every non-entity caller and any untagged chunk is byte-identical to pre-patch).
+
+    Defensive by design: any non-list / unexpected shape yields None (legacy id). The
+    failure mode is "no namespacing" (the pre-patch behaviour), never a crash -- so a
+    malformed belongs_to_set can never *worsen* the contamination, only fail to fix it.
+    """
+    # Only list/tuple inputs carry tags; anything else (None, str, mapping, mock) -> None.
+    if not isinstance(belongs_to_set, (list, tuple)) or not belongs_to_set:
+        return None
+
+    lanes = []
+    for node_set in belongs_to_set:
+        # belongs_to_set is typed `list[DataPoint] | list[str] | None` (DataPoint.py):
+        # at cognify time classify_documents builds NodeSet objects (use .name); but the
+        # field also legitimately holds plain tag strings. Handle both.
+        if isinstance(node_set, str):
+            name = node_set
+        else:
+            name = getattr(node_set, "name", None)
+        if isinstance(name, str) and name.startswith("lane:"):
+            lanes.append(name)
+
+    if not lanes:
+        return None
+
+    # Sorted + deduped so tag ordering never changes the derived id.
+    return ",".join(sorted(set(lanes)))
+
+
 def _create_node_key(node_id: str, category: str) -> str:
     """Create a standardized node key"""
     return f"{node_id}_{category}"
@@ -159,9 +202,14 @@ def _create_entity_node(
     data_chunk: DocumentChunk,
     existing_edges_map: dict,
     ontology_relationships: list,
+    lane: Optional[str] = None,
 ) -> Entity:
-    """Create or retrieve an entity node with ontology validation"""
-    generated_node_id = generate_node_id(node_id)
+    """Create or retrieve an entity node with ontology validation.
+
+    G2 fix: the Entity id is lane-namespaced via `lane` so same-name entities in
+    different lanes do not collide (see generate_node_id / _extract_lane).
+    """
+    generated_node_id = generate_node_id(node_id, lane)
     generated_node_name = generate_node_name(node_name)
     entity_node_key = _create_node_key(generated_node_id, "entity")
 
@@ -179,7 +227,9 @@ def _create_entity_node(
 
     if ontology_validated:
         old_key = entity_node_key
-        generated_node_id = generate_node_id(start_ent_ont.name)
+        # G2 fix: ontology-canonicalized entity ids are ALSO lane-namespaced, otherwise
+        # agent_memory + doc entities could re-merge via a shared canonical name.
+        generated_node_id = generate_node_id(start_ent_ont.name, lane)
         entity_node_key = _create_node_key(generated_node_id, "entity")
         new_node_name = generate_node_name(start_ent_ont.name)
 
@@ -217,6 +267,7 @@ def _process_graph_nodes(
     key_mapping: dict,
     existing_edges_map: dict,
     ontology_relationships: list,
+    lane: Optional[str] = None,
 ) -> None:
     """Process nodes in a knowledge graph"""
     for node in graph.nodes:
@@ -247,6 +298,7 @@ def _process_graph_nodes(
             data_chunk,
             existing_edges_map,
             ontology_relationships,
+            lane,
         )
 
         if data_chunk.contains is None:
@@ -272,16 +324,26 @@ def _process_graph_nodes(
 
 
 def _process_graph_edges(
-    graph: KnowledgeGraph, name_mapping: dict, existing_edges_map: dict, relationships: list
+    graph: KnowledgeGraph,
+    name_mapping: dict,
+    existing_edges_map: dict,
+    relationships: list,
+    lane: Optional[str] = None,
 ) -> None:
-    """Process edges in a knowledge graph"""
+    """Process edges in a knowledge graph.
+
+    G2 fix: edge endpoints are entity names and MUST be lane-namespaced identically to
+    the entity nodes created in _create_entity_node. Otherwise the endpoint ids would not
+    match the created node ids and _populate_node_relations -> _resolve_node would silently
+    drop every entity-entity edge (the missing-key `continue` path).
+    """
     for edge in graph.edges:
         # Normalize before lookup so case differences don't cause misses
         source_id = name_mapping.get(generate_node_name(edge.source_node_id), edge.source_node_id)
         target_id = name_mapping.get(generate_node_name(edge.target_node_id), edge.target_node_id)
 
-        source_node_id = generate_node_id(source_id)
-        target_node_id = generate_node_id(target_id)
+        source_node_id = generate_node_id(source_id, lane)
+        target_node_id = generate_node_id(target_id, lane)
         relationship_name = generate_edge_name(edge.relationship_name)
         edge_key = _create_edge_key(source_node_id, target_node_id, relationship_name)
 
@@ -388,6 +450,10 @@ def expand_with_nodes_and_edges(
         if not graph:
             continue
 
+        # G2 fix: derive the lane discriminator ONCE per chunk and thread it identically
+        # into node creation AND edge-endpoint resolution so entity ids stay consistent.
+        lane = _extract_lane(getattr(data_chunk, "belongs_to_set", None))
+
         # Process nodes first
         _process_graph_nodes(
             data_chunk,
@@ -399,10 +465,11 @@ def expand_with_nodes_and_edges(
             key_mapping,
             existing_edges_map,
             ontology_relationships,
+            lane,
         )
 
         # Then process edges
-        _process_graph_edges(graph, name_mapping, existing_edges_map, relationships)
+        _process_graph_edges(graph, name_mapping, existing_edges_map, relationships, lane)
 
     all_nodes = {**added_nodes_map, **added_ontology_nodes_map}
     all_relationships = relationships + ontology_relationships

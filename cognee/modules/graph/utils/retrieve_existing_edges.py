@@ -1,7 +1,7 @@
 from cognee.infrastructure.databases.graph import get_graph_engine
 from cognee.infrastructure.engine import DataPoint
 from cognee.modules.engine.utils import generate_edge_name, generate_node_id
-from cognee.modules.graph.utils.expand_with_nodes_and_edges import _create_edge_key
+from cognee.modules.graph.utils.expand_with_nodes_and_edges import _create_edge_key, _extract_lane
 from cognee.shared.data_models import KnowledgeGraph
 
 
@@ -50,9 +50,14 @@ async def retrieve_existing_edges(
     for index, data_chunk in enumerate(data_chunks):
         graph = chunk_graphs[index]
 
+        # G2 fix: derive the same lane discriminator used in expand_with_nodes_and_edges so
+        # the dedup-lookup edge keys match the lane-namespaced ids that creation will mint.
+        # (type ids are NOT lane-namespaced, mirroring _create_type_node.)
+        lane = _extract_lane(getattr(data_chunk, "belongs_to_set", None))
+
         for node in graph.nodes:
             type_node_id = generate_node_id(node.type)
-            entity_node_id = generate_node_id(node.id)
+            entity_node_id = generate_node_id(node.id, lane)
 
             if str(type_node_id) not in processed_nodes:
                 type_node_edges.append((data_chunk.id, type_node_id, "exists_in"))
@@ -65,8 +70,8 @@ async def retrieve_existing_edges(
 
         graph_node_edges.extend(
             (
-                generate_node_id(edge.source_node_id),
-                generate_node_id(edge.target_node_id),
+                generate_node_id(edge.source_node_id, lane),
+                generate_node_id(edge.target_node_id, lane),
                 generate_edge_name(edge.relationship_name),
             )
             for edge in graph.edges
